@@ -9,9 +9,15 @@
   if (!grid || !dataEl) return;
 
   let names = [];
-  const tagsMap = new Map(); // username -> tags（后端从 tags.db 合并进 #a-data）
-  try {
-    const raw = JSON.parse(dataEl.textContent) || [];
+  const tagsMap = new Map(); // username -> tags（来自 /data/home.json.gz 或内联 #a-data）
+  const verMap = new Map();  // username -> unix 时间戳版本，用于统一 ?t= 对齐 CF 缓存键
+  const pendingMeta = [];    // 索引携带的轻量元数据（i/a/b），待 cache 初始化后注入
+
+  function ingestEntries(raw) {
+    if (!Array.isArray(raw)) return;
+    names = [];
+    tagsMap.clear();
+    verMap.clear();
     for (const e of raw) {
       // 只接受字符串账号名；畸形条目（n 是对象等）直接丢弃。
       // 否则 cardHTML 里 String(obj) 会渲染成 "@[object Object]"，
@@ -19,12 +25,33 @@
       const n = typeof e === "string" ? e : (e && typeof e === "object" ? e.n : null);
       if (typeof n !== "string" || !n) continue;
       names.push(n);
-      if (e && Array.isArray(e.t)) {
-        const ts = e.t.filter((x) => typeof x === "string" && x);
-        if (ts.length) tagsMap.set(n, ts);
+      if (e && typeof e === "object") {
+        if (Array.isArray(e.t)) {
+          const ts = e.t.filter((x) => typeof x === "string" && x);
+          if (ts.length) tagsMap.set(n, ts);
+        }
+        if (typeof e.v === "string" && e.v) {
+          verMap.set(n, e.v);
+        }
+        // 若 /data/home.json.gz 已附带头像与首图，则无需再回源拉取单账号 .json.gz
+        if (e.a && e.b) {
+          pendingMeta.push([n, { n, i: e.i || "", a: e.a || "", b: e.b || "", v: false }]);
+        }
       }
     }
-  } catch (e) { return; }
+  }
+
+  let hasInlineData = false;
+  const inlineText = (dataEl.textContent || "").trim();
+  if (inlineText) {
+    try {
+      const parsed = JSON.parse(inlineText);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        ingestEntries(parsed);
+        hasInlineData = true;
+      }
+    } catch (e) {}
+  }
 
   const search = document.getElementById("a-search");
   const shownEl = document.getElementById("a-shown");
@@ -359,7 +386,8 @@
     return { name: g("name"), nick: g("nick"), profile_image: g("profile_image") };
   }
   async function fetchMeta(name) {
-    const url = "/api/twitter/" + encodeURIComponent(name) + ".json.gz";
+    const ver = (typeof verMap !== "undefined" && verMap.get(name)) || "";
+    const url = "/api/twitter/" + encodeURIComponent(name) + ".json.gz" + (ver ? "?t=" + encodeURIComponent(ver) : "");
     const res = await fetch(url);
     if (!res.ok) throw new Error("HTTP " + res.status);
     if (!res.body) {
@@ -807,10 +835,35 @@
     reset(list);
   }
 
+  function flushPendingMeta() {
+    while (pendingMeta.length) {
+      const [k, m] = pendingMeta.pop();
+      if (!cache.has(k)) cache.set(k, m);
+    }
+  }
+
   updateGayBtnUI();
   updateExcludeBtnUI();
-  renderTagBar();
-  applyFilter(); // 接管 SSR 预览
+  if (hasInlineData) {
+    flushPendingMeta();
+    renderTagBar();
+    applyFilter(); // 接管 SSR 预览
+  } else {
+    const dataSrc = dataEl.getAttribute("data-src") || "/data/home.json.gz";
+    fetch(dataSrc)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((raw) => {
+        if (!Array.isArray(raw)) return;
+        ingestEntries(raw);
+        flushPendingMeta();
+        renderTagBar();
+        applyFilter();
+      })
+      .catch(() => {
+        // 降级：保留首屏 SSR 卡片并直接触发视口懒加载
+        observeCards(grid.querySelectorAll(".acct"));
+      });
+  }
 
   let timer = 0;
   search && search.addEventListener("input", () => {

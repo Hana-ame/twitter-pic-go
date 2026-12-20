@@ -10,7 +10,10 @@
 package gallery
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"html/template"
 	"io/fs"
@@ -41,11 +44,20 @@ var cssModuleOrder = []string{
 
 // frontendBundle 持有一份已编译的 HTML 模板与内联静态资源快照。
 type frontendBundle struct {
-	templates *template.Template
-	appCSS    template.CSS
-	homeJS    template.JS
-	appJS     template.JS
-	mtime     time.Time
+	templates  *template.Template
+	appCSS     template.CSS
+	appCSSRaw  []byte
+	homeJS     template.JS
+	appJS      template.JS
+	cssHash    string
+	homeJSHash string
+	appJSHash  string
+	mtime      time.Time
+}
+
+func shortHash(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:4])
 }
 
 // assetManager 管理内嵌资源与可选的磁盘热更新。
@@ -156,11 +168,19 @@ func loadEmbeddedBundle() *frontendBundle {
 			cssBuilder.WriteByte('\n')
 		}
 	}
+	cssStr := cssBuilder.String()
+	cssRaw := []byte(cssStr)
+	homeStr := mustReadEmbeddedStatic("home.js")
+	appStr := mustReadEmbeddedStatic("app.js")
 	return &frontendBundle{
-		templates: tmpl,
-		appCSS:    template.CSS(cssBuilder.String()),
-		homeJS:    template.JS(mustReadEmbeddedStatic("home.js")),
-		appJS:     template.JS(mustReadEmbeddedStatic("app.js")),
+		templates:  tmpl,
+		appCSS:     template.CSS(cssStr),
+		appCSSRaw:  cssRaw,
+		homeJS:     template.JS(homeStr),
+		appJS:      template.JS(appStr),
+		cssHash:    shortHash(cssRaw),
+		homeJSHash: shortHash([]byte(homeStr)),
+		appJSHash:  shortHash([]byte(appStr)),
 	}
 }
 
@@ -223,12 +243,18 @@ func loadDiskBundle(dir string) (*frontendBundle, time.Time, error) {
 	if err != nil {
 		return nil, time.Time{}, err
 	}
+	cssStr := cssBuilder.String()
+	cssRaw := []byte(cssStr)
 	return &frontendBundle{
-		templates: tmpl,
-		appCSS:    template.CSS(cssBuilder.String()),
-		homeJS:    template.JS(string(homeBytes)),
-		appJS:     template.JS(string(appBytes)),
-		mtime:     mtime,
+		templates:  tmpl,
+		appCSS:     template.CSS(cssStr),
+		appCSSRaw:  cssRaw,
+		homeJS:     template.JS(string(homeBytes)),
+		appJS:      template.JS(string(appBytes)),
+		cssHash:    shortHash(cssRaw),
+		homeJSHash: shortHash(homeBytes),
+		appJSHash:  shortHash(appBytes),
+		mtime:      mtime,
 	}, mtime, nil
 }
 
@@ -280,13 +306,22 @@ func (m *assetManager) staticHandler() http.Handler {
 			if usingDisk {
 				diskStatic := filepath.Join(m.diskDir, "static")
 				if st, err := os.Stat(diskStatic); err == nil && st.IsDir() {
-					w.Header().Set("Cache-Control", "no-cache")
+					if r.URL.Query().Get("v") != "" {
+						w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+					} else {
+						w.Header().Set("Cache-Control", "no-cache")
+					}
 					http.StripPrefix("/static/", http.FileServer(http.Dir(diskStatic))).ServeHTTP(w, r)
 					return
 				}
 			}
 		}
 		if embeddedHandler != nil {
+			if r.URL.Query().Get("v") != "" {
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			} else {
+				w.Header().Set("Cache-Control", "public, max-age=86400, s-maxage=604800")
+			}
 			embeddedHandler.ServeHTTP(w, r)
 			return
 		}
@@ -294,31 +329,76 @@ func (m *assetManager) staticHandler() http.Handler {
 	})
 }
 
-func render(w http.ResponseWriter, name string, data pageData) {
-	b, _ := defaultAssets.bundle()
-	if data.AppCSS == "" {
-		data.AppCSS = b.appCSS
-	}
-	if data.AppJS == "" {
-		data.AppJS = b.appJS
-	}
-	if data.HomeJS == "" {
-		data.HomeJS = b.homeJS
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	if err := b.templates.ExecuteTemplate(w, name, data); err != nil {
-		log.Printf("gallery: render %s: %v", name, err)
+// cssHandler 输出合并后的模块化 CSS（/static/app.css），配合 ?v=<hash> 命中浏览器与 Cloudflare 永久强缓存。
+func (m *assetManager) cssHandler() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		b, _ := m.bundle()
+		cacheCtrl := "public, max-age=86400, s-maxage=604800"
+		if r.URL.Query().Get("v") != "" {
+			cacheCtrl = "public, max-age=31536000, immutable"
+		}
+		if m != nil && m.diskDir != "" {
+			m.mu.RLock()
+			usingDisk := m.current != m.embedded
+			m.mu.RUnlock()
+			if usingDisk && r.URL.Query().Get("v") == "" {
+				cacheCtrl = "no-cache"
+			}
+		}
+		writeBytesWithETag(w, r, "text/css; charset=utf-8", "", cacheCtrl, b.appCSSRaw)
 	}
 }
 
-func writeHTML(w http.ResponseWriter, body []byte) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+func etagOf(body []byte) string {
+	sum := sha256.Sum256(body)
+	return `W/"` + hex.EncodeToString(sum[:8]) + `"`
+}
+
+func writeBytesWithETag(w http.ResponseWriter, r *http.Request, contentType, contentEncoding, cacheControl string, body []byte) {
+	etag := etagOf(body)
+	if cacheControl != "" {
+		w.Header().Set("Cache-Control", cacheControl)
+	}
+	w.Header().Set("ETag", etag)
+	if r != nil {
+		if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" && (inm == etag || inm == "*") {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
+	w.Header().Set("Content-Type", contentType)
+	if contentEncoding != "" {
+		w.Header().Set("Content-Encoding", contentEncoding)
+	}
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(http.StatusOK)
 	if _, err := w.Write(body); err != nil {
-		log.Printf("gallery: write html: %v", err)
+		log.Printf("gallery: write response: %v", err)
 	}
+}
+
+func render(w http.ResponseWriter, r *http.Request, name string, data pageData, cacheControl string) {
+	b, _ := defaultAssets.bundle()
+	if data.AppCSSHash == "" {
+		data.AppCSSHash = b.cssHash
+	}
+	if data.AppJSHash == "" {
+		data.AppJSHash = b.appJSHash
+	}
+	if data.HomeJSHash == "" {
+		data.HomeJSHash = b.homeJSHash
+	}
+	var buf bytes.Buffer
+	if err := b.templates.ExecuteTemplate(&buf, name, data); err != nil {
+		log.Printf("gallery: render %s: %v", name, err)
+		http.Error(w, "render error", http.StatusInternalServerError)
+		return
+	}
+	writeBytesWithETag(w, r, "text/html; charset=utf-8", "", cacheControl, buf.Bytes())
+}
+
+func writeHTML(w http.ResponseWriter, r *http.Request, body []byte, cacheControl string) {
+	writeBytesWithETag(w, r, "text/html; charset=utf-8", "", cacheControl, body)
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

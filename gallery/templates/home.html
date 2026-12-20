@@ -36,7 +36,7 @@
     <a class="acct" href="/u/{{.Name}}?type=photo" data-n="{{.Name}}"><span class="bnr-ph" style="--h:{{.Hue}}">{{.Initial}}</span><span class="arow"><span class="av" style="--h:{{.Hue}}">{{.Initial}}</span><span class="col"><span class="at">@{{.Name}}</span><span class="nk"></span></span></span><span class="tgs">{{range .Tags}}<span class="tg" data-t="{{.}}">#{{.}}</span>{{end}}</span></a>
     {{end}}
   </div>
-  <script id="a-data" type="application/json">{{.NamesJSON}}</script>
+  <script id="a-data" type="application/json" data-src="{{.DataSrc}}"></script>
   {{end}}
   <!-- a-meta：前端缓存预热器。服务端恒为 {}；离线单文件导出时可烘焙入元数据。 -->
   <script id="a-meta" type="application/json">{}</script>
@@ -93,7 +93,7 @@
 </div>
 
 {{template "footer" .}}
-<script>{{.HomeJS}}</script>
+{{if .HomeJSHash}}<script src="/static/home.js?v={{.HomeJSHash}}" defer></script>{{else}}<script>{{.HomeJS}}</script>{{end}}
 {{/* 广告位（body 底部）：恢复广告投送时在此调用 ad.html 模板；当前已于 2026-10-22 关闭 */}}
 </body>
 </html>

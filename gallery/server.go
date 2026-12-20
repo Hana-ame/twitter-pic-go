@@ -36,6 +36,7 @@ type config struct {
 	bans          *ipban.Manager
 	vis           *vis
 	home          *homeCache
+	homeData      *homeCache
 }
 
 // NewHandler 构建并返回图站的 http.Handler（供与 API 挂载在同一个 HTTP 路由与端口上使用）。
@@ -92,16 +93,22 @@ func NewHandler(dbs ...*sql.DB) http.Handler {
 	cfg.tagLimit = limit.NewFastLimiter(envIntOr("GALLERY_TAG_RATE_MAX", tagRateMax))
 	cfg.bans = ipban.Shared()
 
+	homeTTL := time.Duration(envIntOr("GALLERY_HOME_CACHE_TTL", int(homeCacheTTL/time.Second))) * time.Second
 	cfg.home = newHomeCache(
-		time.Duration(envIntOr("GALLERY_HOME_CACHE_TTL", int(homeCacheTTL/time.Second)))*time.Second,
+		homeTTL,
 		func() ([]byte, error) { return buildHomeHTML(cfg) },
+	)
+	cfg.homeData = newHomeCache(
+		homeTTL,
+		func() ([]byte, error) { return buildHomeDataGz(cfg) },
 	)
 
 	// 注册跨层数据变更钩子：当 API 侧（如 /api/twitter/tag、/api/v2/tags/vote 或封禁接口）
-	// 修改标签或用户状态时，自动使 Gallery 的可见性视图和首页 SSR 缓存失效。
+	// 修改标签或用户状态时，自动使 Gallery 的可见性视图、首页 SSR 缓存与 home.json.gz 缓存失效。
 	targetDB := cfg.db
 	visRef := cfg.vis
 	homeRef := cfg.home
+	homeDataRef := cfg.homeData
 	tags.OnDataChange(func(changedDB *sql.DB) {
 		if changedDB == nil || changedDB == targetDB {
 			if visRef != nil {
@@ -110,13 +117,17 @@ func NewHandler(dbs ...*sql.DB) http.Handler {
 			if homeRef != nil {
 				homeRef.invalidate()
 			}
+			if homeDataRef != nil {
+				homeDataRef.invalidate()
+			}
 		}
 	})
 
-	if cfg.home != nil {
+	if cfg.home != nil || cfg.homeData != nil {
 		go func() {
 			time.Sleep(2 * time.Second)
 			cfg.home.warm()
+			cfg.homeData.warm()
 		}()
 	}
 
@@ -154,6 +165,7 @@ func galleryMux(cfg config, reactions *reactionStore) *http.ServeMux {
 	})
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) { handleHome(w, r, cfg) })
 	mux.HandleFunc("GET /index.html", func(w http.ResponseWriter, r *http.Request) { handleHome(w, r, cfg) })
+	mux.HandleFunc("GET /data/home.json.gz", func(w http.ResponseWriter, r *http.Request) { handleHomeDataGz(w, r, cfg) })
 	mux.HandleFunc("GET /u/{account}", func(w http.ResponseWriter, r *http.Request) { handleAccount(w, r, cfg) })
 	mux.HandleFunc("GET /video/{filepath...}", func(w http.ResponseWriter, r *http.Request) { handleGalleryVideoRedirect(w, r, cfg) })
 	mux.HandleFunc("GET /api/video/{filepath...}", func(w http.ResponseWriter, r *http.Request) { handleGalleryVideoRedirect(w, r, cfg) })
@@ -167,6 +179,7 @@ func galleryMux(cfg config, reactions *reactionStore) *http.ServeMux {
 	mux.HandleFunc("POST /api/tag", func(w http.ResponseWriter, r *http.Request) { handlePostAccountTag(w, r, cfg) })
 	mux.HandleFunc("POST /api/account-tag", func(w http.ResponseWriter, r *http.Request) { handlePostAccountTag(w, r, cfg) })
 
+	mux.HandleFunc("GET /static/app.css", defaultAssets.cssHandler())
 	mux.Handle("GET /static/", defaultAssets.staticHandler())
 	return mux
 }

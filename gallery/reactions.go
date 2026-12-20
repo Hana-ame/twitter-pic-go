@@ -122,6 +122,7 @@ func handleGetReactions(w http.ResponseWriter, r *http.Request, s *reactionStore
 			keys = append(keys, k)
 		}
 	}
+	w.Header().Set("Cache-Control", "public, max-age=30, s-maxage=60")
 	writeJSON(w, s.snapshot(keys))
 }
 

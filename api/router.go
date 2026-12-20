@@ -28,6 +28,7 @@ func SetupRouter(db *sql.DB) *gin.Engine {
 
 	r := gin.Default()
 	r.Use(middleware.CORS())
+	r.Use(middleware.Gzip())
 
 	// 1. V1 API 路由组（/api/twitter/*，内含 /api/twitter/v2/*）
 	apiGroup := r.Group("/api/twitter")
@@ -43,7 +44,7 @@ func SetupRouter(db *sql.DB) *gin.Engine {
 	galleryHandler := gallery.NewHandler(DB)
 
 	// 4. 除 /api/twitter、/api/v2、/api/flutter 专属前缀外的全部路由交由 Gallery SSR 处理器接管
-	//    （包括 /、/u/:account、/static/*、/healthz、/api/reactions、/api/react、/api/tag、/api/tags 等）
+	//    （包括 /、/u/:account、/data/home.json.gz、/static/*、/healthz、/api/reactions、/api/react、/api/tag、/api/tags 等）
 	r.NoRoute(func(c *gin.Context) {
 		p := c.Request.URL.Path
 		if strings.HasPrefix(p, "/api/twitter/") || strings.HasPrefix(p, "/api/v2/") || strings.HasPrefix(p, "/api/flutter/") {

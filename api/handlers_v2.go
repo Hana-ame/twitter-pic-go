@@ -36,6 +36,7 @@
 package api
 
 import (
+	"bytes"
 	"compress/gzip"
 	"database/sql"
 	"encoding/json"
@@ -43,7 +44,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -302,9 +302,29 @@ func formatJsonGzURL(username string, lastModify time.Time) string {
 		return ""
 	}
 	if !lastModify.IsZero() {
-		return fmt.Sprintf("/api/twitter/%s.json.gz?t=%s", username, url.QueryEscape(lastModify.Format(time.RFC3339)))
+		return fmt.Sprintf("/api/twitter/%s.json.gz?t=%d", username, lastModify.UTC().Unix())
 	}
 	return fmt.Sprintf("/api/twitter/%s.json.gz", username)
+}
+
+// writeJSONOrGz 在请求路径以 .json.gz 结尾时输出预压缩 gzip + Content-Encoding: gzip，
+// 利用 Cloudflare 默认缓存 .gz 扩展名的规则直接命中边缘缓存；普通路径则照常返回 JSON。
+func writeJSONOrGz(c *gin.Context, status int, v any) {
+	if !strings.HasSuffix(strings.ToLower(c.Request.URL.Path), ".json.gz") {
+		c.JSON(status, v)
+		return
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "marshal json failed"})
+		return
+	}
+	var buf bytes.Buffer
+	zw, _ := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	_, _ = zw.Write(raw)
+	_ = zw.Close()
+	c.Header("Content-Encoding", "gzip")
+	c.Data(status, "application/json; charset=utf-8", buf.Bytes())
 }
 
 func checkNotModified(c *gin.Context, modtime time.Time) bool {
@@ -998,7 +1018,7 @@ func HandleGetUserTimelineV2(c *gin.Context) {
 		cacheHeader = "public, max-age=3600, s-maxage=86400, stale-while-revalidate=3600"
 	}
 	c.Header("Cache-Control", cacheHeader)
-	c.JSON(http.StatusOK, UserTimelineResponse{
+	writeJSONOrGz(c, http.StatusOK, UserTimelineResponse{
 		Username: u.Username,
 		AccountInfo: V2AccountInfo{
 			Name:          name,
@@ -1240,7 +1260,30 @@ func HandleVoteEmojiV2(c *gin.Context) {
 // HandleGetRankingV2 GET /v2/ranking 或 GET /v2/emojis/ranking
 // 返回全量日/周/月榜单以及所有上榜用户的富卡片字典（users），
 // 新版 twitter-pic-react 只需 1 次请求即可渲染整个排行榜，无需 N+1 拉取 json.gz。
+var (
+	rankingCacheMu    sync.RWMutex
+	rankingCacheResp  *RankingV2Response
+	rankingCacheAt    time.Time
+	rankingCacheMtime time.Time
+	rankingCacheTTL   = 5 * time.Minute
+)
+
 func HandleGetRankingV2(c *gin.Context) {
+	var fileMtime time.Time
+	if st, err := os.Stat(RankFileJSON); err == nil {
+		fileMtime = st.ModTime()
+	}
+
+	rankingCacheMu.RLock()
+	if rankingCacheResp != nil && time.Since(rankingCacheAt) < rankingCacheTTL && rankingCacheMtime.Equal(fileMtime) {
+		cached := *rankingCacheResp
+		rankingCacheMu.RUnlock()
+		c.Header("Cache-Control", "public, max-age=300, s-maxage=600, stale-while-revalidate=300")
+		writeJSONOrGz(c, http.StatusOK, cached)
+		return
+	}
+	rankingCacheMu.RUnlock()
+
 	var allData AllRankData
 	if b, err := os.ReadFile(RankFileJSON); err == nil {
 		_ = json.Unmarshal(b, &allData)
@@ -1299,11 +1342,18 @@ func HandleGetRankingV2(c *gin.Context) {
 		}
 	}
 
-	c.Header("Cache-Control", "public, max-age=300, s-maxage=600, stale-while-revalidate=300")
-	c.JSON(http.StatusOK, RankingV2Response{
+	resp := RankingV2Response{
 		Rankings: allData,
 		Users:    usersMap,
-	})
+	}
+	rankingCacheMu.Lock()
+	rankingCacheResp = &resp
+	rankingCacheAt = time.Now()
+	rankingCacheMtime = fileMtime
+	rankingCacheMu.Unlock()
+
+	c.Header("Cache-Control", "public, max-age=300, s-maxage=600, stale-while-revalidate=300")
+	writeJSONOrGz(c, http.StatusOK, resp)
 }
 
 // ==================== 首页 Feed 聚合与缓存 ====================
@@ -1323,14 +1373,14 @@ func HandleGetFeedV2(c *gin.Context) {
 		cached := *feedCache
 		feedCacheMu.Unlock()
 		c.Header("Cache-Control", "public, max-age=30, s-maxage=60")
-		c.JSON(http.StatusOK, cached)
+		writeJSONOrGz(c, http.StatusOK, cached)
 		return
 	}
 	feedCacheMu.Unlock()
 
 	if DB == nil {
 		c.Header("Cache-Control", "public, max-age=30, s-maxage=60")
-		c.JSON(http.StatusOK, FeedResponse{
+		writeJSONOrGz(c, http.StatusOK, FeedResponse{
 			TopTags:     []TagCountItem{},
 			RecentUsers: []FlutterUser{},
 			TotalUsers:  0,
@@ -1384,7 +1434,7 @@ func HandleGetFeedV2(c *gin.Context) {
 	feedCacheMu.Unlock()
 
 	c.Header("Cache-Control", "public, max-age=30, s-maxage=60")
-	c.JSON(http.StatusOK, resp)
+	writeJSONOrGz(c, http.StatusOK, resp)
 }
 
 // ==================== 标签投票 (统一现代 API) ====================
@@ -1580,7 +1630,7 @@ func HandleGetTagCloudV2(c *gin.Context) {
 
 	if DB == nil {
 		c.Header("Cache-Control", "public, max-age=300, s-maxage=600")
-		c.JSON(http.StatusOK, TagCloudResponse{
+		writeJSONOrGz(c, http.StatusOK, TagCloudResponse{
 			Total: 0,
 			Tags:  []TagCountItem{},
 		})
@@ -1604,7 +1654,7 @@ func HandleGetTagCloudV2(c *gin.Context) {
 	}
 
 	c.Header("Cache-Control", "public, max-age=300, s-maxage=600, stale-while-revalidate=300")
-	c.JSON(http.StatusOK, TagCloudResponse{
+	writeJSONOrGz(c, http.StatusOK, TagCloudResponse{
 		Total: len(items),
 		Tags:  items,
 	})
@@ -1634,6 +1684,7 @@ func RegisterV2Routes(g *gin.RouterGroup) {
 
 	// 5. 用户完整时间线视图（供新版 twitter-pic-react 单次获取资料+标签+Emoji+带 cover/ouo_url 的 timeline）
 	g.GET("/users/:username/timeline", HandleGetUserTimelineV2)
+	g.GET("/users/:username/timeline.json.gz", HandleGetUserTimelineV2)
 
 	// 6. 用户轻量资料与媒体统计概览
 	g.GET("/users/:username/profile", HandleGetUserProfileV2)
@@ -1654,18 +1705,24 @@ func RegisterV2Routes(g *gin.RouterGroup) {
 	g.POST("/users/:username/emojis", limit.RateLimitMiddleware(limiter), HandleVoteEmojiV2)
 	g.POST("/emojis/vote", limit.RateLimitMiddleware(limiter), HandleVoteEmojiV2)
 	g.GET("/ranking", HandleGetRankingV2)
+	g.GET("/ranking.json.gz", HandleGetRankingV2)
 	g.GET("/emojis/ranking", HandleGetRankingV2)
+	g.GET("/emojis/ranking.json.gz", HandleGetRankingV2)
 
 	// 11. 首页聚合 Feed（带内存缓存，冷启动 0.1ms 极速响应）
 	g.GET("/feed", HandleGetFeedV2)
+	g.GET("/feed.json.gz", HandleGetFeedV2)
 	g.GET("/home", HandleGetFeedV2)
+	g.GET("/home.json.gz", HandleGetFeedV2)
 
 	// 12. 增强搜索接口（支持 tag/nick/username 分页）
 	g.GET("/search", HandleSearchUsersV2)
 
 	// 13. 标签云
 	g.GET("/tags/cloud", HandleGetTagCloudV2)
+	g.GET("/tags/cloud.json.gz", HandleGetTagCloudV2)
 	g.GET("/tag-cloud", HandleGetTagCloudV2)
+	g.GET("/tag-cloud.json.gz", HandleGetTagCloudV2)
 
 	// 14. 视频链接专属重定向端点（接收视频 path 或 ?url= -> 替换 host 为 twimg.moonchan.xyz -> 302 直连代理地址）
 	// 2026-10-23 起广告跳转已关闭（视频直连配额中间件随广告一并移除）：直接 302，不再经 ouo.io 广告页。
@@ -1678,5 +1735,8 @@ func registerFeedInvalidationHook() {
 		feedCacheMu.Lock()
 		feedCache = nil
 		feedCacheMu.Unlock()
+		rankingCacheMu.Lock()
+		rankingCacheResp = nil
+		rankingCacheMu.Unlock()
 	})
 }

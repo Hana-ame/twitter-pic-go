@@ -2,24 +2,31 @@ package gallery
 
 import (
 	"bytes"
+	"compress/gzip"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"html/template"
 	"log"
 	"net/http"
+	"net/url"
+	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Hana-ame/twitter-pic-go/tags"
 )
 
 type mediaItem struct {
-	URL     string
-	OuoURL  string
-	IsVideo bool
-	TweetID int64
-	Cover   string
+	URL      string
+	ThumbURL string
+	OuoURL   string
+	IsVideo  bool
+	TweetID  int64
+	Cover    string
 }
 
 type accountPage struct {
@@ -40,6 +47,7 @@ type accountPage struct {
 	HrefVideo string
 	PrevHref  string
 	NextHref  string
+	JsonGzURL string
 	RawJSON   template.JS
 	ATagsJSON template.JS
 	MediaBase string
@@ -55,9 +63,13 @@ type acctItem struct {
 }
 
 type acctEntry struct {
-	Name string   `json:"n"`
-	Tags []string `json:"t,omitempty"`
-	U    string   `json:"u,omitempty"`
+	Name   string   `json:"n"`
+	Tags   []string `json:"t,omitempty"`
+	U      string   `json:"u,omitempty"`
+	Ver    string   `json:"v,omitempty"`
+	Nick   string   `json:"i,omitempty"`
+	Avatar string   `json:"a,omitempty"`
+	Banner string   `json:"b,omitempty"`
 }
 
 type homeData struct {
@@ -65,7 +77,7 @@ type homeData struct {
 	Preview   []acctItem
 	Cloud     []tags.Count
 	Untagged  int
-	NamesJSON template.JS
+	DataSrc   string
 	MediaBase string
 }
 
@@ -76,7 +88,17 @@ type pageData struct {
 	AppCSS     template.CSS
 	AppJS      template.JS
 	HomeJS     template.JS
+	AppCSSHash string
+	AppJSHash  string
+	HomeJSHash string
 	LegacyBase string
+}
+
+type userMetaRow struct {
+	Nick   string
+	Avatar string
+	Banner string
+	Ver    string
 }
 
 func hueOf(s string) int {
@@ -87,6 +109,95 @@ func hueOf(s string) int {
 	return h
 }
 
+func parseTimeUnixString(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	layouts := []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999999-07:00",
+		"2006-01-02 15:04:05-07:00",
+		"2006-01-02 15:04:05.999999999Z07:00",
+		"2006-01-02 15:04:05",
+		"2006-01-02T15:04:05",
+	}
+	for _, layout := range layouts {
+		if t, err := time.Parse(layout, raw); err == nil && !t.IsZero() {
+			return strconv.FormatInt(t.UTC().Unix(), 10)
+		}
+	}
+	return ""
+}
+
+// loadUsersMetaMap 一次性从 SQLite users 表读取所有可见账号的轻量展示字段与版本时间戳，
+// 供 /data/home.json.gz 携带，减少首页卡片滚动时逐个回源拉取单账号 .json.gz。
+// 若旧库缺少冗余列（如单测最小 schema），自动静默降级返回 nil。
+func loadUsersMetaMap(db *sql.DB) map[string]userMetaRow {
+	if db == nil {
+		return nil
+	}
+	rows, err := db.Query(`SELECT username, COALESCE(nick, ''), COALESCE(avatar, ''), COALESCE(banner, ''), COALESCE(CAST(last_modify AS TEXT), '') FROM users WHERE status = 'SUCCESS'`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	out := make(map[string]userMetaRow)
+	for rows.Next() {
+		var uname, nick, avatar, banner, lm string
+		if err := rows.Scan(&uname, &nick, &avatar, &banner, &lm); err != nil {
+			continue
+		}
+		out[uname] = userMetaRow{
+			Nick:   strings.TrimSpace(nick),
+			Avatar: strings.TrimSpace(avatar),
+			Banner: strings.TrimSpace(banner),
+			Ver:    parseTimeUnixString(lm),
+		}
+	}
+	return out
+}
+
+func loadHomeEntries(cfg config) ([]acctEntry, int, error) {
+	names, err := listAccounts(cfg.jsonDir)
+	if err != nil {
+		return nil, 0, fmt.Errorf("read json dir: %w", err)
+	}
+	names = cfg.vis.filter(names)
+	tagged := cfg.tags.ForUsers(names)
+	lm := cfg.tags.LastModifyFor(names)
+	metaMap := loadUsersMetaMap(cfg.db)
+
+	entries := make([]acctEntry, 0, len(names))
+	untagged := 0
+	for _, n := range names {
+		t := tagged[n]
+		entry := acctEntry{Name: n, Tags: t, U: lm[n]}
+		if m, ok := metaMap[n]; ok {
+			entry.Nick = m.Nick
+			entry.Avatar = m.Avatar
+			entry.Banner = m.Banner
+			entry.Ver = m.Ver
+		}
+		if entry.Ver == "" && entry.U != "" {
+			entry.Ver = parseTimeUnixString(entry.U)
+		}
+		entries = append(entries, entry)
+		if len(t) == 0 {
+			untagged++
+		}
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].U != entries[j].U {
+			return entries[i].U > entries[j].U
+		}
+		return entries[i].Name < entries[j].Name
+	})
+	return entries, untagged, nil
+}
+
 func handleHome(w http.ResponseWriter, r *http.Request, cfg config) {
 	body, err := homeHTML(cfg)
 	if err != nil {
@@ -94,7 +205,23 @@ func handleHome(w http.ResponseWriter, r *http.Request, cfg config) {
 		http.Error(w, "home: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeHTML(w, body)
+	writeHTML(w, r, body, "public, max-age=60, s-maxage=300, stale-while-revalidate=60")
+}
+
+func handleHomeDataGz(w http.ResponseWriter, r *http.Request, cfg config) {
+	var gzBody []byte
+	var err error
+	if cfg.homeData == nil {
+		gzBody, err = buildHomeDataGz(cfg)
+	} else {
+		gzBody, err = cfg.homeData.html()
+	}
+	if err != nil {
+		log.Printf("gallery: 首页索引 home.json.gz 构造失败: %v", err)
+		http.Error(w, "home data: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeBytesWithETag(w, r, "application/json; charset=utf-8", "gzip", "public, max-age=60, s-maxage=300, stale-while-revalidate=60", gzBody)
 }
 
 func homeHTML(cfg config) ([]byte, error) {
@@ -110,33 +237,39 @@ func homeHTML(cfg config) ([]byte, error) {
 	return cfg.home.html()
 }
 
-func buildHomeHTML(cfg config) ([]byte, error) {
-	names, err := listAccounts(cfg.jsonDir)
+func buildHomeDataGz(cfg config) ([]byte, error) {
+	entries, _, err := loadHomeEntries(cfg)
 	if err != nil {
-		return nil, fmt.Errorf("read json dir: %w", err)
+		return nil, err
 	}
-	names = cfg.vis.filter(names)
+	raw, err := json.Marshal(entries)
+	if err != nil {
+		return nil, fmt.Errorf("marshal home entries: %w", err)
+	}
+	var buf bytes.Buffer
+	zw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := zw.Write(raw); err != nil {
+		_ = zw.Close()
+		return nil, err
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func buildHomeHTML(cfg config) ([]byte, error) {
+	entries, untagged, err := loadHomeEntries(cfg)
+	if err != nil {
+		return nil, err
+	}
 	// 首屏只直出 20 个账号卡片（与 static/home.js 的 STEP 对齐）。
-	// 页面里的预览图/头像由 home.js 按视口懒加载；直出更多卡片只会白占首屏 HTML
-	// 体积和 DOM（JS 接管后会重排），并不会让首屏更快。
+	// 全量账号索引已拆分至 /data/home.json.gz（触发 Cloudflare .gz 默认边缘缓存），
+	// 不再明文内联进首页 HTML。
 	const previewN = 20
-	tagged := cfg.tags.ForUsers(names)
-	lm := cfg.tags.LastModifyFor(names)
-	entries := make([]acctEntry, 0, len(names))
-	untagged := 0
-	for _, n := range names {
-		t := tagged[n]
-		entries = append(entries, acctEntry{Name: n, Tags: t, U: lm[n]})
-		if len(t) == 0 {
-			untagged++
-		}
-	}
-	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].U != entries[j].U {
-			return entries[i].U > entries[j].U
-		}
-		return entries[i].Name < entries[j].Name
-	})
 	top := cfg.vis.cloud()
 	if top == nil && cfg.tags != nil {
 		top = cfg.tags.Cloud(cloudTopN, true)
@@ -149,25 +282,44 @@ func buildHomeHTML(cfg config) ([]byte, error) {
 		}
 		preview = append(preview, acctItem{Name: e.Name, Initial: initial, Hue: hueOf(e.Name), Tags: e.Tags})
 	}
-	dataJSON, err := json.Marshal(entries)
-	if err != nil {
-		return nil, fmt.Errorf("marshal entries: %w", err)
-	}
 	b, _ := defaultAssets.bundle()
 	var buf bytes.Buffer
 	if err := b.templates.ExecuteTemplate(&buf, "home.html", pageData{
 		Title: "首页",
 		Home: &homeData{
-			Total: len(names), Preview: preview, Cloud: top, Untagged: untagged,
-			NamesJSON: template.JS(dataJSON), MediaBase: cfg.mediaBase,
+			Total: len(entries), Preview: preview, Cloud: top, Untagged: untagged,
+			DataSrc: "/data/home.json.gz", MediaBase: cfg.mediaBase,
 		},
-		AppCSS:     b.appCSS,
-		HomeJS:     b.homeJS,
+		AppCSSHash: b.cssHash,
+		HomeJSHash: b.homeJSHash,
 		LegacyBase: cfg.legacyBase,
 	}); err != nil {
 		return nil, fmt.Errorf("render home.html: %w", err)
 	}
 	return buf.Bytes(), nil
+}
+
+func resolveAccountVersion(cfg config, slug, fp string) string {
+	if cfg.db != nil {
+		var lm string
+		if err := cfg.db.QueryRow(`SELECT COALESCE(CAST(last_modify AS TEXT), '') FROM users WHERE username = ?`, slug).Scan(&lm); err == nil {
+			if v := parseTimeUnixString(lm); v != "" {
+				return v
+			}
+		}
+	}
+	if st, err := os.Stat(fp); err == nil && !st.ModTime().IsZero() {
+		return strconv.FormatInt(st.ModTime().UTC().Unix(), 10)
+	}
+	return ""
+}
+
+func formatAccountJsonGzURL(slug, ver string) string {
+	u := "/api/twitter/" + url.PathEscape(slug) + ".json.gz"
+	if ver != "" {
+		u += "?t=" + ver
+	}
+	return u
 }
 
 func handleAccount(w http.ResponseWriter, r *http.Request, cfg config) {
@@ -176,7 +328,8 @@ func handleAccount(w http.ResponseWriter, r *http.Request, cfg config) {
 		http.NotFound(w, r)
 		return
 	}
-	doc, err := loadDocument(filepath.Join(cfg.jsonDir, slug+".json.gz"))
+	fp := filepath.Join(cfg.jsonDir, slug+".json.gz")
+	doc, err := loadDocument(fp)
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -209,17 +362,6 @@ func handleAccount(w http.ResponseWriter, r *http.Request, cfg config) {
 		nextCursor = int64(end)
 	}
 
-	for i := range doc.Timeline {
-		if doc.Timeline[i].Type == "video" || doc.Timeline[i].Type == "animated_gif" {
-			doc.Timeline[i].URL = overrideVideoURL(cfg.videoBase, doc.Timeline[i].URL)
-			doc.Timeline[i].Cover = mediaURL(cfg.mediaBase, strings.TrimSpace(doc.Timeline[i].Cover))
-		}
-	}
-	raw, err := json.Marshal(doc)
-	if err != nil {
-		raw = []byte("{}")
-	}
-
 	var atagJSON []byte
 	if b, err := json.Marshal(cfg.tags.Weights(slug)); err == nil {
 		atagJSON = b
@@ -227,6 +369,8 @@ func handleAccount(w http.ResponseWriter, r *http.Request, cfg config) {
 	if atagJSON == nil {
 		atagJSON = []byte("{}")
 	}
+
+	ver := resolveAccountVersion(cfg, slug, fp)
 
 	acc := &accountPage{
 		Slug:      slug,
@@ -246,11 +390,11 @@ func handleAccount(w http.ResponseWriter, r *http.Request, cfg config) {
 		HrefVideo: buildHref(slug, "video", 0),
 		PrevHref:  buildHref(slug, filter, prevCursor),
 		NextHref:  buildHref(slug, filter, nextCursor),
-		RawJSON:   template.JS(raw),
+		JsonGzURL: formatAccountJsonGzURL(slug, ver),
 		ATagsJSON: template.JS(atagJSON),
 		MediaBase: cfg.mediaBase,
 		VideoBase: cfg.videoBase,
 		LegacyURL: legacyURL(cfg.legacyBase, slug),
 	}
-	render(w, "account.html", pageData{Title: acc.Name, Account: acc, LegacyBase: cfg.legacyBase})
+	render(w, r, "account.html", pageData{Title: acc.Name, Account: acc, LegacyBase: cfg.legacyBase}, "public, max-age=120, s-maxage=600, stale-while-revalidate=120")
 }

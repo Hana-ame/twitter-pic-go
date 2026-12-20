@@ -6,7 +6,7 @@
 <!-- 告知爬虫与安全过滤器该页面为成人内容，避免全站隐瞒判定 -->
 <meta name="rating" content="RTA-5042-1996-1400-1577-RTA" />
 <meta name="rating" content="adult" />
-<style>{{.AppCSS}}</style>
+{{if .AppCSSHash}}<link rel="stylesheet" href="/static/app.css?v={{.AppCSSHash}}">{{else}}<style>{{.AppCSS}}</style>{{end}}
 </head>
 {{end}}
 

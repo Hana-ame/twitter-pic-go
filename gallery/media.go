@@ -94,11 +94,16 @@ func buildAll(doc document, mediaBase, videoBase string) []mediaItem {
 		} else {
 			u = mediaURL(mediaBase, raw)
 		}
+		thumb := u
+		if !isVideo {
+			thumb = toSmallMediaURL(u)
+		}
 		out = append(out, mediaItem{
-			URL:     u,
-			OuoURL:  ouo,
-			IsVideo: isVideo,
-			TweetID: te.TweetID,
+			URL:      u,
+			ThumbURL: thumb,
+			OuoURL:   ouo,
+			IsVideo:  isVideo,
+			TweetID:  te.TweetID,
 			// 视频封面使用 gallery_dl 添加的 cover 字段，直接替换 host 为 pbs.moonchan.xyz
 			Cover: mediaURL(mediaBase, strings.TrimSpace(te.Cover)),
 		})
@@ -280,4 +285,23 @@ func safeName(name string) bool {
 		return false
 	}
 	return name == filepath.Base(name)
+}
+
+// toSmallMediaURL 将图片 URL 中的 name=orig/large/... 降级为 name=small（680px），
+// 供 SSR 首屏网格缩略图展示，避免首屏直接拉取原图浪费流量。
+func toSmallMediaURL(raw string) string {
+	if raw == "" {
+		return raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	q := u.Query()
+	if q.Has("name") {
+		q.Set("name", "small")
+		u.RawQuery = q.Encode()
+		return u.String()
+	}
+	return raw
 }

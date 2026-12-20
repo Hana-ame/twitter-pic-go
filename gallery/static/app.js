@@ -10,8 +10,11 @@
   var grid = document.getElementById('g-grid');
   if (!dataEl || !grid) return;
 
-  var data;
-  try { data = JSON.parse(dataEl.textContent); } catch (e) { return; }
+  var data = null;
+  var inlineRaw = (dataEl.textContent || '').trim();
+  if (inlineRaw) {
+    try { data = JSON.parse(inlineRaw); } catch (e) { data = null; }
+  }
 
   var aTags = {};
   var aTagsEl = document.getElementById('g-atags');
@@ -61,16 +64,23 @@
 
   var slug = grid.getAttribute('data-slug') || '';
   var PER = parseInt(grid.getAttribute('data-per') || '12', 10) || 12;
-  var all = (data.timeline || []).filter(function (m) { return m && m.url; }).map(function (m) {
-    var isVid = (m.type === 'video' || m.type === 'animated_gif');
-    return {
-      url: m.url,
-      ouoUrl: isVid ? getDirectVideoURL(m.url) : '',
-      id: (m.tweet_id || 0),
-      video: isVid,
-      cover: m.cover || ''
-    };
-  });
+  var all = [];
+  function hydrateDoc(doc) {
+    if (!doc || typeof doc !== 'object') return;
+    all = (doc.timeline || []).filter(function (m) { return m && m.url; }).map(function (m) {
+      var isVid = (m.type === 'video' || m.type === 'animated_gif');
+      return {
+        url: m.url,
+        ouoUrl: isVid ? getDirectVideoURL(m.url) : '',
+        id: (m.tweet_id || 0),
+        video: isVid,
+        cover: m.cover || ''
+      };
+    });
+  }
+  if (data) {
+    hydrateDoc(data);
+  }
 
   /* ---------- URL 状态：type 过滤 + 游标 ---------- */
   function qs() { return new URLSearchParams(location.search); }
@@ -652,7 +662,20 @@
 
   initAccountTags();
   renderATags();
-  renderGrid();
+  if (data) {
+    renderGrid();
+  } else {
+    var jsonSrc = dataEl.getAttribute('data-src') || ('/api/twitter/' + encodeURIComponent(slug) + '.json.gz');
+    fetch(jsonSrc)
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (doc) {
+        if (!doc) return;
+        data = doc;
+        hydrateDoc(doc);
+        renderGrid();
+      })
+      .catch(function () {});
+  }
   var uavImg = document.querySelector('.uav img');
   if (uavImg && uavImg.getAttribute('src')) {
     loadMedia(uavImg, getImageURL(uavImg.getAttribute('src')));

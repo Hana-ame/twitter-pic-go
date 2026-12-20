@@ -69,6 +69,7 @@ func handleTagCloud(w http.ResponseWriter, r *http.Request, cfg config) {
 	if cloud == nil {
 		cloud = []tags.Count{}
 	}
+	w.Header().Set("Cache-Control", "public, max-age=120, s-maxage=300, stale-while-revalidate=120")
 	writeJSON(w, cloud)
 }
 
@@ -125,6 +126,7 @@ func handleTagUsers(w http.ResponseWriter, r *http.Request, cfg config) {
 		users = []string{}
 	}
 
+	w.Header().Set("Cache-Control", "public, max-age=60, s-maxage=120, stale-while-revalidate=60")
 	writeJSON(w, map[string]any{
 		"tag":   tag,
 		"count": len(users),
@@ -146,6 +148,7 @@ func handleGetAccountTags(w http.ResponseWriter, r *http.Request, cfg config) {
 		}
 		out[u] = cfg.tags.Weights(u)
 	}
+	w.Header().Set("Cache-Control", "public, max-age=30, s-maxage=60")
 	writeJSON(w, out)
 }
 
@@ -199,5 +202,7 @@ func handlePostAccountTag(w http.ResponseWriter, r *http.Request, cfg config) {
 		return
 	}
 	cfg.home.invalidate()
+	cfg.homeData.invalidate()
+	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 	writeJSON(w, map[string]any{"user": user, "tags": cfg.tags.Weights(user)})
 }

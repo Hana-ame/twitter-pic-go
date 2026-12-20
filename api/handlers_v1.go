@@ -26,7 +26,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -188,14 +187,19 @@ func GetMetaData(c *gin.Context) {
 	}
 
 	if user.Status != "SUCCESS" {
+		c.Header("Cache-Control", "public, max-age=300, s-maxage=600")
 		c.File("banned.json")
 		return
 	}
 
 	if !strings.HasSuffix(fn, ".json.gz") {
-		// 未带 .json.gz 后缀时（如 GET /api/twitter/:username），302 重定向到带时间戳的 .json.gz 文件路径
-		tStr := url.QueryEscape(user.LastModify.String())
-		c.Redirect(http.StatusFound, "/api/twitter/"+username+".json.gz?t="+tStr)
+		// 未带 .json.gz 后缀时（如 GET /api/twitter/:username），302 重定向到统一 Unix 时间戳的 .json.gz 路径
+		c.Header("Cache-Control", "public, max-age=60, s-maxage=300")
+		c.Redirect(http.StatusFound, formatJsonGzURL(username, user.LastModify))
+		return
+	}
+
+	if checkNotModified(c, user.LastModify) {
 		return
 	}
 
@@ -358,7 +362,14 @@ func GetEmojisGz(c *gin.Context) {
 		return
 	}
 
-	c.DataFromReader(200, fileInfo.Size(), "application/json", f, map[string]string{"content-encoding": "gzip"})
+	if checkNotModified(c, fileInfo.ModTime()) {
+		return
+	}
+
+	c.DataFromReader(200, fileInfo.Size(), "application/json", f, map[string]string{
+		"Content-Encoding": "gzip",
+		"Cache-Control":    "public, max-age=300, s-maxage=3600, stale-while-revalidate=600",
+	})
 }
 
 // POST /emojis?username={}&emoji={}
